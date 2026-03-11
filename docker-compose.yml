@@ -1,0 +1,213 @@
+version: "3.9"
+
+services:
+  # ===========================================
+  # Nginx Reverse Proxy
+  # ===========================================
+  nginx:
+    image: nginx:1.25-alpine
+    container_name: ai-chat-nginx
+    ports:
+      - "${NGINX_PORT:-8080}:80"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/conf.d:/etc/nginx/conf.d:ro
+    depends_on:
+      web-portal:
+        condition: service_healthy
+      webhook-api:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - ai-chat-network
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:80/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # ===========================================
+  # Web Portal (ChatGPT-Style UI)
+  # ===========================================
+  web-portal:
+    build:
+      context: ./services/web-portal
+      dockerfile: Dockerfile
+    container_name: ai-chat-web-portal
+    environment:
+      - WEBHOOK_API_HOST=${WEBHOOK_API_HOST:-webhook-api}
+      - WEBHOOK_API_PORT=${WEBHOOK_API_PORT:-8000}
+      - REDIS_HOST=${REDIS_HOST:-redis}
+      - REDIS_PORT=${REDIS_PORT:-6379}
+      - REDIS_PASSWORD=${REDIS_PASSWORD:-}
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - ai-chat-network
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
+  # ===========================================
+  # Webhook API
+  # ===========================================
+  webhook-api:
+    build:
+      context: ./services/webhook-api
+      dockerfile: Dockerfile
+    container_name: ai-chat-webhook-api
+    environment:
+      - POSTGRES_HOST=${POSTGRES_HOST:-postgres}
+      - POSTGRES_PORT=${POSTGRES_PORT:-5432}
+      - POSTGRES_DB=${POSTGRES_DB:-ai_chat}
+      - POSTGRES_USER=${POSTGRES_USER:-ai_chat_user}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-}
+      - REDIS_HOST=${REDIS_HOST:-redis}
+      - REDIS_PORT=${REDIS_PORT:-6379}
+      - REDIS_PASSWORD=${REDIS_PASSWORD:-}
+      - AI_ROUTER_HOST=${AI_ROUTER_HOST:-ai-router}
+      - AI_ROUTER_PORT=${AI_ROUTER_PORT:-8000}
+      - RATE_LIMIT_REQUESTS=${RATE_LIMIT_REQUESTS:-60}
+      - RATE_LIMIT_WINDOW=${RATE_LIMIT_WINDOW:-60}
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      ai-router:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - ai-chat-network
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+
+  # ===========================================
+  # AI Router
+  # ===========================================
+  ai-router:
+    build:
+      context: ./services/ai-router
+      dockerfile: Dockerfile
+    container_name: ai-chat-ai-router
+    environment:
+      - OLLAMA_HOST=${OLLAMA_HOST:-ollama}
+      - OLLAMA_PORT=${OLLAMA_PORT:-11434}
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-llama3.2:1b}
+      - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}
+      - DEEPSEEK_API_URL=${DEEPSEEK_API_URL:-}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - GEMINI_API_URL=${GEMINI_API_URL:-}
+      - REDIS_HOST=${REDIS_HOST:-redis}
+      - REDIS_PORT=${REDIS_PORT:-6379}
+      - REDIS_PASSWORD=${REDIS_PASSWORD:-}
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+    depends_on:
+      ollama:
+        condition: service_started
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - ai-chat-network
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+
+  # ===========================================
+  # Worker Service
+  # ===========================================
+  worker:
+    build:
+      context: ./services/worker
+      dockerfile: Dockerfile
+    container_name: ai-chat-worker
+    environment:
+      - POSTGRES_HOST=${POSTGRES_HOST:-postgres}
+      - POSTGRES_PORT=${POSTGRES_PORT:-5432}
+      - POSTGRES_DB=${POSTGRES_DB:-ai_chat}
+      - POSTGRES_USER=${POSTGRES_USER:-ai_chat_user}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-}
+      - REDIS_HOST=${REDIS_HOST:-redis}
+      - REDIS_PORT=${REDIS_PORT:-6379}
+      - REDIS_PASSWORD=${REDIS_PASSWORD:-}
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - ai-chat-network
+
+  # ===========================================
+  # PostgreSQL Database
+  # ===========================================
+  postgres:
+    image: postgres:16-alpine
+    container_name: ai-chat-postgres
+    environment:
+      - POSTGRES_DB=${POSTGRES_DB:-ai_chat}
+      - POSTGRES_USER=${POSTGRES_USER:-ai_chat_user}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-changeme_postgres_password_2024}
+    volumes:
+      - ./volumes/postgres/data:/var/lib/postgresql/data
+      - ./database/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    restart: unless-stopped
+    networks:
+      - ai-chat-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-ai_chat_user} -d ${POSTGRES_DB:-ai_chat}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # ===========================================
+  # Redis Cache
+  # ===========================================
+  redis:
+    image: redis:7-alpine
+    container_name: ai-chat-redis
+    command: redis-server --requirepass ${REDIS_PASSWORD:-changeme_redis_password_2024} --appendonly yes
+    volumes:
+      - ./volumes/redis:/data
+    restart: unless-stopped
+    networks:
+      - ai-chat-network
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD:-changeme_redis_password_2024}", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ===========================================
+  # Ollama AI Model Server
+  # ===========================================
+  ollama:
+    image: ollama/ollama:latest
+    container_name: ai-chat-ollama
+    volumes:
+      - ./volumes/ollama:/root/.ollama
+    restart: unless-stopped
+    networks:
+      - ai-chat-network
+
+networks:
+  ai-chat-network:
+    driver: bridge
+    name: ai-chat-network
